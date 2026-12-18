@@ -21,9 +21,6 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # 国内镜像：不设置的话 pub get 和 SDK 下载经常超时
-  PUB_HOSTED_URL: https://pub.flutter-io.cn
-  FLUTTER_STORAGE_BASE_URL: https://storage.flutter-io.cn
   # 钉住版本，stable 频道推新版时构建不会无故变红
   FLUTTER_VERSION: 3.50.0
 
