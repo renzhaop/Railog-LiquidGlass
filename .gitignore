@@ -1,0 +1,14 @@
+# Ticket generator assets are server-only and must never be committed.
+**/CODE1.OTF
+**/PAPERTICKETS.OTF
+**/District.json
+**/blue.png
+**/red.png
+**/cardboard_*.png
+**/ShangguSansHWSC-*.otf
+**/GothicMB101Pr6DeBold.otf
+**/KingHwaOldSong.ttf
+**/ticket-assets/
+.pinyin-check/
+**/bin/
+**/obj/

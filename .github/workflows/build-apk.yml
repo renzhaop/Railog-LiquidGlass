@@ -1,0 +1,135 @@
+name: Build APK
+
+# 仓库里只保留这一个工作流：
+# - 在网页上点 Run workflow 手动编译
+# - 推送到默认分支 main 时自动编译
+# 只出 debug APK，不用任何签名密钥，谁都能点一次就跑通。
+on:
+  workflow_dispatch:
+  # 默认分支是 main，只认它，避免 master 误触发或空跑
+  push:
+    branches:
+      - main
+
+# 手动触发时要把 APK 挂到 Release，需要写权限
+permissions:
+  contents: write
+
+# 连点两次时排掉上一次，省得抢同一个 Release 标签
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 国内镜像：不设置的话 pub get 和 SDK 下载经常超时
+  PUB_HOSTED_URL: https://pub.flutter-io.cn
+  FLUTTER_STORAGE_BASE_URL: https://storage.flutter-io.cn
+  # 钉住版本，stable 频道推新版时构建不会无故变红
+  FLUTTER_VERSION: 3.50.0
+
+jobs:
+  build-apk:
+    name: 编译 debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      # 项目用的是 Gradle 9.5 + AGP 9.3.1，要求 JDK 17 以上。
+      # 用 21 兼容性最好；如果哪天日志里报 JDK 版本问题，把 21 改成 17 即可。
+      - name: 安装 JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: 安装 Flutter SDK
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      # 不写死 app/ 目录：以后目录挪了也不用改 yml
+      - name: 定位 Flutter 工程目录
+        id: app
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f app/pubspec.yaml ]; then
+            dir=app
+          else
+            found=$(find . -name pubspec.yaml \
+              -not -path './.*' -not -path '*/node_modules/*' -not -path '*/build/*' \
+              | head -n 1)
+            test -n "$found" || { echo "没有找到 pubspec.yaml" >&2; exit 1; }
+            dir="${found#./}"
+            dir="$(dirname "$dir")"
+          fi
+          test -f "$dir/pubspec.yaml" || { echo "pubspec.yaml 不在 $dir 下" >&2; exit 1; }
+          echo "使用工程目录: $dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - name: 拉取依赖（flutter pub get）
+        working-directory: ${{ steps.app.outputs.dir }}
+        run: flutter pub get
+
+      - name: 编译 debug APK
+        working-directory: ${{ steps.app.outputs.dir }}
+        run: flutter build apk --debug
+
+      - name: 收集 APK
+        id: apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="${{ steps.app.outputs.dir }}/build/app/outputs/flutter-apk/app-debug.apk"
+          if [ ! -f "$src" ]; then
+            echo "没有找到 $src，下面是本次编译出的所有 APK：" >&2
+            find . -name '*.apk' -print >&2 || true
+            exit 1
+          fi
+          mkdir -p dist
+          cp "$src" dist/RailLog-3.0.0-debug.apk
+          ls -lh dist
+          echo "path=dist/RailLog-3.0.0-debug.apk" >> "$GITHUB_OUTPUT"
+
+      - name: 上传构建产物（Artifact）
+        uses: actions/upload-artifact@v4
+        with:
+          name: raillog-debug-apk
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
+          retention-days: 14
+
+      # 标签用「构建号 + 时间戳」，不会重复；重跑一次也是新标签
+      - name: 生成 Release 标签
+        id: tag
+        if: github.event_name == 'workflow_dispatch'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "tag=apk-${{ github.run_number }}-$(date -u +%Y%m%d%H%M%S)" >> "$GITHUB_OUTPUT"
+
+      # 手动触发时把 APK 挂到 Release，手机浏览器点链接就能直接下
+      - name: 发布到 Release（仅手动触发）
+        if: github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: "RailLog 3.0.0 测试包 · 构建 ${{ github.run_number }}"
+          body: |
+            RailLog 3.0.0 液态玻璃版 debug APK，用于安装到手机查看界面效果。
+
+            - 源码版本：3.0.0
+            - 构建类型：debug（用 Android 默认调试签名，可直接安装）
+            - 编译提交：${{ github.sha }}
+
+            安装方法：手机浏览器打开本页，点下方 APK 直接下载；下载后在文件管理器里点开安装，
+            系统提示「未知来源应用」时允许即可。iPhone 装不了这个包。
+          files: ${{ steps.apk.outputs.path }}
+          prerelease: true
+          draft: false

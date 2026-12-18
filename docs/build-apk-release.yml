@@ -1,0 +1,200 @@
+# =====================================================================
+# 可选：带正式签名的构建工作流
+# ---------------------------------------------------------------------
+# 这份文件**故意不放在** .github/workflows/ 里，所以不会被 GitHub 自动跑。
+# 想启用时，把它另存/粘贴成 .github/workflows/build-apk-release.yml。
+#
+# 启用前必须在仓库 Settings → Secrets and variables → Actions 里配好 4 个 Secret：
+#   KEYSTORE_BASE64    keystore 文件（.jks）的 base64 文本，一行，无换行
+#   KEY_ALIAS          keystore 里的别名，例如 raillog
+#   KEY_PASSWORD       该别名的密码
+#   STORE_PASSWORD     keystore 本身的密码
+# 缺任何一个，第一步「检查签名密钥」就会带着中文提示失败，不会白跑 10 分钟。
+#
+# 签出的包和 debug 包签名不同：装上正式包之前要先卸载 debug 包；
+# 反过来也一样。换签名 = 用户必须先卸载，数据会丢。
+# =====================================================================
+name: Build APK (Release, 正式签名)
+
+on:
+  # 只手动触发：正式包不该被随手一推就发出去
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-apk-release
+  cancel-in-progress: false
+
+env:
+  PUB_HOSTED_URL: https://pub.flutter-io.cn
+  FLUTTER_STORAGE_BASE_URL: https://storage.flutter-io.cn
+  FLUTTER_VERSION: 3.50.0
+
+jobs:
+  build-release-apk:
+    name: 编译已签名 release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 安装 JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+
+      - name: 安装 Flutter SDK
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: 定位 Flutter 工程目录
+        id: app
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f app/pubspec.yaml ]; then
+            dir=app
+          else
+            found=$(find . -name pubspec.yaml \
+              -not -path './.*' -not -path '*/node_modules/*' -not -path '*/build/*' \
+              | head -n 1)
+            test -n "$found" || { echo "没有找到 pubspec.yaml" >&2; exit 1; }
+            dir="${found#./}"
+            dir="$(dirname "$dir")"
+          fi
+          test -f "$dir/pubspec.yaml" || { echo "pubspec.yaml 不在 $dir 下" >&2; exit 1; }
+          echo "使用工程目录: $dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      # 四个 Secret 缺一个就当场停下，并说清楚缺哪个
+      - name: 检查签名密钥是否已配置
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in KEYSTORE_BASE64 KEY_ALIAS KEY_PASSWORD STORE_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::缺少 Secret：$name（Settings → Secrets and variables → Actions 里补上）"
+              missing=1
+            fi
+          done
+          test "$missing" -eq 0
+
+      # 还原 keystore 到 $RUNNER_TEMP：在仓库目录之外，不可能被误提交
+      - name: 还原 keystore 并写入 key.properties
+        id: signing
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          APP_DIR: ${{ steps.app.outputs.dir }}
+        run: |
+          set -euo pipefail
+          ks="$RUNNER_TEMP/raillog-upload.jks"
+          printf '%s' "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 -d > "$ks"
+          test -s "$ks" || { echo "::error::keystore 解出来是空文件，检查 KEYSTORE_BASE64 是否复制完整"; exit 1; }
+          chmod 600 "$ks"
+
+          # app/android/app/build.gradle.kts 里 rootProject 就是 app/android，
+          # 所以 key.properties 必须放在 $APP_DIR/android/ 下
+          props="$APP_DIR/android/key.properties"
+          {
+            printf 'storePassword=%s\n' "$STORE_PASSWORD"
+            printf 'keyPassword=%s\n'   "$KEY_PASSWORD"
+            printf 'keyAlias=%s\n'      "$KEY_ALIAS"
+            printf 'storeFile=%s\n'     "$ks"
+          } > "$props"
+          chmod 600 "$props"
+          echo "签名配置已写入 $props（storeFile=$ks）"
+          echo "keystore=$ks" >> "$GITHUB_OUTPUT"
+
+      - name: 拉取依赖（flutter pub get）
+        working-directory: ${{ steps.app.outputs.dir }}
+        run: flutter pub get
+
+      # 出通用包，一个 APK 就能装所有手机；想按 CPU 架构拆分就改成
+      # flutter build apk --release --split-per-abi
+      - name: 编译 release APK（正式签名）
+        working-directory: ${{ steps.app.outputs.dir }}
+        run: flutter build apk --release
+
+      - name: 校验 APK 是否真的用正式签名
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="${{ steps.app.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk"
+          test -f "$src" || { echo "没有找到 $src" >&2; find . -name '*.apk' >&2 || true; exit 1; }
+          # aapt 不保证存在，用 apksigner 验证；两者都没有就跳过
+          apksigner=$(find "$ANDROID_SDK_ROOT/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n1 || true)
+          if [ -n "$apksigner" ]; then
+            "$apksigner" verify --print-certs "$src" | head -n 5
+          else
+            echo "::warning::没找到 apksigner，跳过签名校验"
+          fi
+
+      - name: 收集 APK
+        id: apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          src="${{ steps.app.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk"
+          mkdir -p dist
+          cp "$src" dist/RailLog-3.0.0-release.apk
+          ls -lh dist
+          echo "path=dist/RailLog-3.0.0-release.apk" >> "$GITHUB_OUTPUT"
+
+      - name: 上传构建产物（Artifact）
+        uses: actions/upload-artifact@v4
+        with:
+          name: raillog-release-apk
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 生成 Release 标签
+        id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "tag=release-${{ github.run_number }}-$(date -u +%Y%m%d%H%M%S)" >> "$GITHUB_OUTPUT"
+
+      - name: 发布到 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: "RailLog 3.0.0 正式签名包 · 构建 ${{ github.run_number }}"
+          body: |
+            RailLog 3.0.0 液态玻璃版，release 构建，已用项目正式密钥签名。
+
+            - 源码版本：3.0.0
+            - 构建类型：release
+            - 编译提交：${{ github.sha }}
+
+            这个包和 debug 包签名不同，装着 debug 版的话要先卸载再装。
+            换签名会清空应用数据，装之前先用 Excel 导出需要的记录。
+          files: ${{ steps.apk.outputs.path }}
+          prerelease: false
+          draft: false
+
+      # 最后删掉签名材料，剩下的步骤（比如以后加的缓存）拿不到密钥
+      - name: 清理签名材料
+        if: always()
+        shell: bash
+        run: |
+          rm -f "${{ steps.signing.outputs.keystore }}" "${{ steps.app.outputs.dir }}/android/key.properties" || true
